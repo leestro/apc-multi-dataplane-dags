@@ -7,6 +7,7 @@ Nothing here needs credentials.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import socket
@@ -26,7 +27,8 @@ def _http(url: str, headers: dict | None = None, method: str = "GET") -> str | N
 
 
 def _aws() -> dict | None:
-    """EC2 instance metadata (IMDSv2). Pods reach it when the node allows a hop limit of 2."""
+    """EC2 instance metadata (IMDSv2). Pods reach it only when the node allows a hop limit of 2;
+    EKS nodes default to 1, which blocks pods (see _aws_from_egress for the fallback)."""
     token = _http(
         "http://169.254.169.254/latest/api/token",
         headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"},
@@ -48,6 +50,26 @@ def _aws() -> dict | None:
         "instance_type": d.get("instanceType"),
         "instance_id": d.get("instanceId"),
     }
+
+
+def _aws_from_egress(ip: str) -> dict | None:
+    """Match the egress IP (the VPC's NAT gateway) against AWS's published EC2 ranges.
+
+    Needs no metadata access, so it works on EKS nodes with an IMDS hop limit of 1.
+    """
+    try:
+        addr = ipaddress.ip_address(ip)
+        with urllib.request.urlopen("https://ip-ranges.amazonaws.com/ip-ranges.json", timeout=15) as resp:
+            prefixes = json.load(resp)["prefixes"]
+    except Exception:
+        return None
+    hits = [ipaddress.ip_network(p["ip_prefix"]) for p in prefixes
+            if p["service"] == "EC2" and addr in ipaddress.ip_network(p["ip_prefix"])]
+    if not hits:
+        return None
+    best = max(hits, key=lambda n: n.prefixlen)
+    region = next(p["region"] for p in prefixes if p["service"] == "EC2" and p["ip_prefix"] == str(best))
+    return {"cloud": "aws", "region": region, "source": f"egress IP in AWS EC2 range {best}"}
 
 
 def _gcp() -> dict | None:
@@ -75,6 +97,8 @@ def _namespace() -> str | None:
 def collect(dag_file: str) -> dict:
     """Return everything we know about where this task is running."""
     here = Path(dag_file).resolve()
+    egress = _http("https://checkip.amazonaws.com") or "unavailable"
+    meta = _aws() or _gcp() or (egress != "unavailable" and _aws_from_egress(egress)) or "unavailable"
     return {
         # Set per deployment by the lab bootstrap (Houston environment variables).
         "declared": {
@@ -87,8 +111,8 @@ def collect(dag_file: str) -> dict:
         "repo_path": {"pillar_dir": here.parent.parent.name, "team_dir": here.parent.name},
         # Discovered at runtime; independent of anything the lab declared.
         "observed": {
-            "cloud_metadata": _aws() or _gcp() or "unavailable",
-            "egress_ip": _http("https://checkip.amazonaws.com") or "unavailable",
+            "cloud_metadata": meta,
+            "egress_ip": egress,
             "pod": socket.gethostname(),
             "namespace": _namespace(),
             "k8s_api": os.getenv("KUBERNETES_SERVICE_HOST"),
